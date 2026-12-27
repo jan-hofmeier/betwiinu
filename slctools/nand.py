@@ -8,6 +8,9 @@ from struct import unpack, pack
 from Crypto.Cipher import AES
 
 NUM_SUPER = 64
+NUM_SUPER_SLCCMPT = 16
+SUPERBLOCK_MAGIC_SLC = b"SFS!"
+SUPERBLOCK_MAGIC_SLCCMPT = b"SFFS"
 CLUSTER_PER_SUPER = 16
 TOTAL_CLUSTER = 0x8000
 PAGE_SIZE = 2048
@@ -558,16 +561,46 @@ def read_superblock(nand, cluster):
 		superblock_data.extend(nand.get_cluster(cluster + offset))
 	return superblock_data
 
-def find_newest_superblock(nand):
+def detect_nand_type(nand):
+	"""Detect whether the NAND image is SLC (SFS!, 64 superblocks) or SLCCMPT (SFFS, 16 superblocks)."""
+	slccmpt_start = TOTAL_CLUSTER - NUM_SUPER_SLCCMPT * CLUSTER_PER_SUPER
+	for cluster in range(slccmpt_start, TOTAL_CLUSTER, CLUSTER_PER_SUPER):
+		if nand.get_cluster(cluster)[:4] == SUPERBLOCK_MAGIC_SLCCMPT:
+			return "SLCCMPT", SUPERBLOCK_MAGIC_SLCCMPT, NUM_SUPER_SLCCMPT
+	return "SLC", SUPERBLOCK_MAGIC_SLC, NUM_SUPER
+
+def read_otp_keys(otp_path, is_slccmpt=False):
+	"""Read AES and HMAC keys from otp.bin for SLC or SLCCMPT."""
+	with open(otp_path, 'rb') as f:
+		if is_slccmpt:
+			f.seek(0x058)
+			aes_key = f.read(0x10)
+			f.seek(0x044)
+			hmac_key = f.read(0x14)
+		else:
+			f.seek(0x170)
+			aes_key = f.read(0x10)
+			f.seek(0x1E0)
+			hmac_key = f.read(0x14)
+	return aes_key, hmac_key
+
+def find_newest_superblock(nand, num_super=None, magic=None):
+	if num_super is None or magic is None:
+		_, detected_magic, detected_num_super = detect_nand_type(nand)
+		if num_super is None:
+			num_super = detected_num_super
+		if magic is None:
+			magic = detected_magic
+
 	highest_valid_hmac_version = 0
 	highest_valid_hmac_cluster = None
 
 	highest_any_version = 0
 	highest_any_cluster = None
 
-	for superblock_cluster in range(TOTAL_CLUSTER - NUM_SUPER * CLUSTER_PER_SUPER, TOTAL_CLUSTER, CLUSTER_PER_SUPER):
+	for superblock_cluster in range(TOTAL_CLUSTER - num_super * CLUSTER_PER_SUPER, TOTAL_CLUSTER, CLUSTER_PER_SUPER):
 		raw_superblock = read_superblock(nand, superblock_cluster)
-		if raw_superblock[:4] != b"SFS!":
+		if raw_superblock[:4] != magic:
 			continue
 		superblock = SFFS(raw_superblock)
 		version = superblock.version()
@@ -591,7 +624,9 @@ def find_newest_superblock(nand):
 		print("highest superblock: %x / %x" % (highest_valid_hmac_version, highest_valid_hmac_cluster))
 		return highest_valid_hmac_cluster
 	elif highest_any_cluster is not None:
-		print("Warning: No HMAC-verified superblock found. Using highest-version SFS! superblock (ISFSHAX / custom): %x / %x" % (highest_any_version, highest_any_cluster))
+		magic_str = magic.decode("ascii", errors="replace")
+		print("Warning: No HMAC-verified superblock found. Using highest-version %s superblock (ISFSHAX / custom): %x / %x" % (magic_str, highest_any_version, highest_any_cluster))
 		return highest_any_cluster
 	else:
-		raise ValueError("No valid SFS! superblock found in SLC image!")
+		magic_str = magic.decode("ascii", errors="replace")
+		raise ValueError(f"No valid {magic_str} superblock found in NAND image!")

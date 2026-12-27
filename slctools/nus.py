@@ -69,7 +69,9 @@ class Title:
                 f.write(data)
         return data
 
-    def tmd(self):
+    def tmd(self, version=None):
+        if version is not None:
+            return self.get(f"tmd.{version}", ("title.tmd",))
         return self.get("tmd", ("title.tmd",))
 
     def cetk(self):

@@ -89,14 +89,16 @@ def find_isfshax_slots(nand):
 def find_fat_bad_blocks(nand):
     """Blocks with clusters marked bad in the FAT of the newest superblock
     (e.g. found bad by IOSU at runtime), excluding isfshax's slots."""
+    nand_type, magic, num_super = detect_nand_type(nand)
     try:
-        superblock = SFFS(read_superblock(nand, find_newest_superblock(nand)))
+        superblock = SFFS(read_superblock(nand, find_newest_superblock(nand, num_super=num_super, magic=magic)))
     except ValueError:
         print("No SFFS superblock found (chip not used in a Wii U yet?), only checking spare markers")
         return set()
-    start = TOTAL_CLUSTER - NUM_SUPER * CLUSTER_PER_SUPER
+    start = TOTAL_CLUSTER - num_super * CLUSTER_PER_SUPER
+    isfshax_slots = find_isfshax_slots(nand) if nand_type == "SLC" else set()
     isfshax_clusters = {start + slot * CLUSTER_PER_SUPER + i
-                        for slot in find_isfshax_slots(nand) for i in range(CLUSTER_PER_SUPER)}
+                        for slot in isfshax_slots for i in range(CLUSTER_PER_SUPER)}
     return {c // 8 for c in range(TOTAL_CLUSTER)
             if superblock.fat.get_cluster_entry(c) == FAT_CLUSTER_BAD and c not in isfshax_clusters}
 
@@ -217,18 +219,17 @@ Examples:
     if otp_path is None and os.path.exists("input/otp.bin"):
         otp_path = "input/otp.bin"
     otp_key = otp_hmac = None
+    print(f"Opening NAND image {args.image}...")
+    nand = NANDFormatSpare(args.image)
+    nand_type, magic, num_super = detect_nand_type(nand)
+    print(f"Detected {nand_type} image ({num_super} superblocks, magic {magic!r})")
+
     if otp_path:
         print(f"Reading OTP keys from {otp_path}...")
-        with open(otp_path, 'rb') as f:
-            f.seek(0x170)
-            otp_key = f.read(0x10)
-            f.seek(0x1E0)
-            otp_hmac = f.read(0x14)
+        otp_key, otp_hmac = read_otp_keys(otp_path, is_slccmpt=(nand_type == "SLCCMPT"))
     else:
         print("No otp.bin: skipping key setup (boot1/bad-blocks extraction doesn't need it; SFFS file content does).")
 
-    print(f"Opening NAND image {args.image}...")
-    nand = NANDFormatSpare(args.image)
     nand.set_keys(otp_key, otp_hmac)
 
     user_targets = list(args.extract) + list(args.paths)
@@ -244,7 +245,7 @@ Examples:
         extract_bad_blocks(nand, args.bad_blocks or os.path.join(args.output_dir, "bad_blocks.txt"))
 
     # Boot1
-    if args.boot1 is not None or do_all or "boot1" in user_targets or "boot1.bin" in user_targets:
+    if args.boot1 is not None or (do_all and nand_type == "SLC") or "boot1" in user_targets or "boot1.bin" in user_targets:
         extract_boot1(nand, args.boot1 or os.path.join(args.output_dir, "boot1.bin"))
 
     # Dedicated --scfm flag
@@ -271,11 +272,11 @@ Examples:
             print("Error: extracting SFFS files/folders requires --otp (file content is encrypted).")
             sys.exit(1)
         print("Loading SFFS filesystem...")
-        superblock_cluster = find_newest_superblock(nand)
+        superblock_cluster = find_newest_superblock(nand, num_super=num_super, magic=magic)
         latest_superblock = SFFS(read_superblock(nand, superblock_cluster))
         root_entry = SFFS_entry(latest_superblock.fst, latest_superblock.fat, 0, "")
 
-        if find_isfshax_slots(nand):
+        if nand_type == "SLC" and find_isfshax_slots(nand):
             print("Warning: this SLC has isfshax. If the console relies on it, restore a repacked image only with the latest minute - it keeps the installed isfshax, older versions overwrite it and the console bricks.")
 
         total_files = 0
